@@ -5,6 +5,7 @@
 
 #include <optional>
 
+#include "../../support/nvtx.h"
 #include "../../support/utils.h"
 #include "../sampler/sampler.h"
 #include "batch_prefill_base.h"

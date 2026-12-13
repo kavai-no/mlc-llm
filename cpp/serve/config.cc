@@ -26,8 +26,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 
 uint64_t TotalDetectGlobalMemory(DLDevice device) {
   // Get single-card GPU size.
-  tvm::ffi::Any rv;
-  DeviceAPI::Get(device)->GetAttr(device, DeviceAttrKind::kTotalGlobalMemory, &rv);
+  tvm::ffi::Any rv = DeviceAPI::Get(device)->GetAttr(device, "total_global_memory");
   int64_t gpu_size_bytes = rv.cast<int64_t>();
   // Since the memory size returned by the OpenCL runtime is smaller than the actual available
   // memory space, we set a best available space so that MLC LLM can run 7B or 8B models on Android
@@ -695,7 +694,7 @@ Result<MemUsageEstimationResult> EstimateMemoryUsageOnMode(
     // - Read the vocab size and compile-time prefill chunk size (which affects memory allocation).
     tvm::ffi::json::Object compile_time_model_config =
         json::Lookup<tvm::ffi::json::Object>(model_configs[i], "model_config");
-    int64_t vocab_size = json::Lookup<int64_t>(compile_time_model_config, "vocab_size");
+    int64_t vocab_size = json::Lookup<int64_t>(model_configs[i], "vocab_size");
     int64_t prefill_chunk_size =
         json::Lookup<int64_t>(compile_time_model_config, "prefill_chunk_size");
     // - Calculate KV cache memory usage.
@@ -839,7 +838,7 @@ Result<InferrableEngineConfig> InferrableEngineConfig::InferForKVCache(
   int64_t temp_buffer_bytes = 0;
   for (const ModelMetadata& metadata : model_metadata) {
     for (const ModelMetadata::Param& param : metadata.params) {
-      int64_t param_size = param.dtype.bytes();
+      int64_t param_size = (param.dtype.bits * param.dtype.lanes + 7) / 8;
       for (int64_t v : param.shape) {
         TVM_FFI_ICHECK_GE(v, 0);
         param_size *= v;
@@ -973,7 +972,7 @@ Result<InferrableEngineConfig> InferrableEngineConfig::InferForRNNState(
   int64_t temp_buffer_bytes = 0;
   for (const ModelMetadata& metadata : model_metadata) {
     for (const ModelMetadata::Param& param : metadata.params) {
-      int64_t param_size = param.dtype.bytes();
+      int64_t param_size = (param.dtype.bits * param.dtype.lanes + 7) / 8;
       for (int64_t v : param.shape) {
         TVM_FFI_ICHECK_GE(v, 0);
         param_size *= v;
@@ -994,7 +993,7 @@ Result<InferrableEngineConfig> InferrableEngineConfig::InferForRNNState(
     // - Read the vocab size and compile-time prefill chunk size (which affects memory allocation).
     tvm::ffi::json::Object compile_time_model_config =
         json::Lookup<tvm::ffi::json::Object>(model_configs[i], "model_config");
-    int64_t vocab_size = json::Lookup<int64_t>(compile_time_model_config, "vocab_size");
+    int64_t vocab_size = json::Lookup<int64_t>(model_configs[i], "vocab_size");
     int64_t prefill_chunk_size =
         json::Lookup<int64_t>(compile_time_model_config, "prefill_chunk_size");
     int64_t head_size = json::Lookup<int64_t>(compile_time_model_config, "head_size");

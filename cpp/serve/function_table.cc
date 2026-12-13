@@ -9,7 +9,6 @@
 #include <tvm/ffi/extra/module.h>
 #include <tvm/ffi/function.h>
 #include <tvm/runtime/disco/session.h>
-#include <tvm/runtime/memory/memory_manager.h>
 #include <tvm/runtime/tensor.h>
 
 #include <cstdlib>
@@ -24,8 +23,6 @@
 namespace mlc {
 namespace llm {
 namespace serve {
-
-using tvm::Downcast;
 
 Optional<Shape> GetDiscoWorkerCPUBinding(int num_workers) {
   const char* raw_cpu_binding = std::getenv("MLC_DISCO_WORKER_CPU_BINDING");
@@ -74,35 +71,36 @@ void FunctionTable::Init(String reload_lib_path, Device device, tvm::ffi::json::
 
   int num_workers = num_shards * num_stages;
   if (num_workers > 1) {
-    TVM_FFI_ICHECK(session.defined());
+    TVM_FFI_ICHECK(session.has_value());
     this->sess = session.value();
     this->use_disco = true;
-    this->disco_mod = sess->CallPacked(sess->GetGlobalFunc("runtime.disco.load_vm_module"),
-                                       reload_lib_path, Optional<Device>(std::nullopt));
-    this->mod_get_func = [this, fmodule_get_function = sess->GetGlobalFunc(
+    this->disco_mod =
+        sess.value()->CallPacked(sess.value()->GetGlobalFunc("runtime.disco.load_vm_module"),
+                                 reload_lib_path, Optional<Device>(std::nullopt));
+    this->mod_get_func = [this, fmodule_get_function = sess.value()->GetGlobalFunc(
                                     "ffi.ModuleGetFunction")](const std::string& name) -> Function {
-      DRef func = sess->CallPacked(fmodule_get_function, this->disco_mod, name, true);
+      DRef func = sess.value()->CallPacked(fmodule_get_function, this->disco_mod, name, true);
       bool exists = (func->DebugGetFromRemote(0).as<Function>()) != nullptr;
       if (!exists) {
         return Function(nullptr);
       }
-      return SessionFuncAsPackedFunc(sess, func, name);
+      return SessionFuncAsPackedFunc(sess.value(), func, name);
     };
     if (num_stages == 1) {
       if (Optional<Shape> cpu_ids = GetDiscoWorkerCPUBinding(/*num_workers=*/num_shards)) {
         Shape cpu_ids_value = cpu_ids.value();
-        sess->CallPacked(sess->GetGlobalFunc("runtime.disco.bind_worker_to_cpu_core"),
-                         cpu_ids_value);
+        sess.value()->CallPacked(
+            sess.value()->GetGlobalFunc("runtime.disco.bind_worker_to_cpu_core"), cpu_ids_value);
       }
     }
     this->get_global_func = [this](const std::string& name) -> Function {
-      return SessionFuncAsPackedFunc(sess, sess->GetGlobalFunc(name), name);
+      return SessionFuncAsPackedFunc(sess.value(), sess.value()->GetGlobalFunc(name), name);
     };
     this->model_metadata_ = ModelMetadata::FromModule(
         this->disco_mod.value()->DebugGetFromRemote(0).cast<Module>(), std::move(model_config));
     this->_InitFunctions();
   } else {
-    TVM_FFI_ICHECK(!session.defined());
+    TVM_FFI_ICHECK(!session.has_value());
     Optional<Module> executable = std::nullopt;
     Optional<Function> fload_exec;
     if (StartsWith(reload_lib_path, "system://")) {
@@ -111,7 +109,7 @@ void FunctionTable::Init(String reload_lib_path, Device device, tvm::ffi::json::
       std::replace(system_lib_prefix.begin(), system_lib_prefix.end(), /*old=*/'-', /*new=*/'_');
       executable = f_load_system_lib(system_lib_prefix + "_").cast<Module>();
       fload_exec = executable.value()->GetFunction("vm_load_executable");
-      TVM_FFI_ICHECK(fload_exec.defined())
+      TVM_FFI_ICHECK(fload_exec.has_value())
           << "Cannot find system lib with " << system_lib_prefix
           << ", please make sure you set model_lib field consistently with the compilation ";
     } else {
@@ -120,22 +118,20 @@ void FunctionTable::Init(String reload_lib_path, Device device, tvm::ffi::json::
       /* precompile opencl kernel programs */
       if (device.device_type == kDLOpenCL) {
         auto f_get = executable.value()->GetFunction("opencl.GetPreCompiledPrograms", true);
-        TVM_FFI_ICHECK(f_get.defined()) << "Cannot find opencl.GetPreCompiledPrograms";
+        TVM_FFI_ICHECK(f_get.has_value()) << "Cannot find opencl.GetPreCompiledPrograms";
         tvm::ffi::String bytes = f_get.value()().cast<String>();
         auto f_set = executable.value()->GetFunction("opencl.SetPreCompiledPrograms", true);
-        TVM_FFI_ICHECK(f_set.defined()) << "Cannot find opencl.SetPreCompiledPrograms";
+        TVM_FFI_ICHECK(f_set.has_value()) << "Cannot find opencl.SetPreCompiledPrograms";
         f_set.value()(tvm::ffi::String(bytes));
       }
-      TVM_FFI_ICHECK(fload_exec.defined()) << "TVM runtime cannot find vm_load_executable";
+      TVM_FFI_ICHECK(fload_exec.has_value()) << "TVM runtime cannot find vm_load_executable";
     }
     this->use_disco = false;
     this->local_vm = fload_exec.value()().cast<Module>();
     this->local_vm.value()
         ->GetFunction("vm_initialization")
-        .value()(static_cast<int>(device.device_type), device.device_id,
-                 static_cast<int>(tvm::runtime::memory::AllocatorType::kPooled),
-                 static_cast<int>(kDLCPU), 0,
-                 static_cast<int>(tvm::runtime::memory::AllocatorType::kPooled));
+        .value()(static_cast<int>(device.device_type), device.device_id, static_cast<int>(kDLCPU),
+                 0);
     this->mod_get_func = [this](const std::string& name) -> Function {
       return this->local_vm.value()->GetFunction(name, true).value_or(Function(nullptr));
     };
@@ -216,6 +212,9 @@ void FunctionTable::_InitFunctions() {
   this->decode_func_ = mod_get_func("batch_decode");
   this->extend_func_ = mod_get_func("batch_extend");
   this->verify_func_ = mod_get_func("batch_verify");
+  this->token_prefill_func_ = mod_get_func("batch_prefill_tokens");
+  this->token_decode_func_ = mod_get_func("batch_decode_tokens");
+  this->token_verify_func_ = mod_get_func("batch_verify_tokens");
   this->single_batch_prefill_to_last_hidden_func_ = mod_get_func("prefill_to_last_hidden_states");
   this->single_batch_decode_to_last_hidden_func_ = mod_get_func("decode_to_last_hidden_states");
   this->prefill_to_last_hidden_func_ = mod_get_func("batch_prefill_to_last_hidden_states");
@@ -237,15 +236,14 @@ void FunctionTable::_InitFunctions() {
       mod->GetFunction("apply_bitmask_inplace", true).value_or(Function(nullptr));
   this->alloc_embedding_tensor_func_ = mod_get_func("alloc_embedding_tensor");
   this->cuda_graph_alloc_init_func_ = mod_get_func("cuda_graph_alloc_init");
+  this->create_rnn_state_func_ = mod_get_func("create_rnn_state");
   this->create_kv_cache_func_ = mod_get_func("create_flashinfer_paged_kv_cache");
   if (this->model_metadata_.sliding_window_size != -1 || !this->create_kv_cache_func_.defined()) {
-    Function f_create_rnn_state = mod_get_func("create_rnn_state");
     if (this->model_metadata_.kv_state_kind == KVStateKind::kHybrid) {
       // Hybrid models need both KV cache and RNN state.
       this->create_kv_cache_func_ = mod_get_func("create_tir_paged_kv_cache");
-      this->create_rnn_state_func_ = f_create_rnn_state;
-    } else if (f_create_rnn_state.defined()) {
-      this->create_kv_cache_func_ = f_create_rnn_state;
+    } else if (this->create_rnn_state_func_.defined()) {
+      this->create_kv_cache_func_ = this->create_rnn_state_func_;
     } else {
       this->create_kv_cache_func_ = mod_get_func("create_tir_paged_kv_cache");
     }
@@ -297,14 +295,15 @@ void FunctionTable::_InitFunctions() {
   this->scatter_hidden_states_func_ = mod_get_func("scatter_hidden_states");
 }
 
-ObjectRef FunctionTable::Empty(Shape shape, DataType dtype, Device device,
+ObjectRef FunctionTable::Empty(Shape shape, DLDataType dtype, Device device,
                                bool worker0_only) const {
   if (this->use_disco) {
-    DRef empty_func = sess->GetGlobalFunc("runtime.disco.empty");
-    return sess->CallPacked(empty_func, shape, dtype, Optional<Device>(std::nullopt), worker0_only,
-                            /*in_group=*/false);
+    DRef empty_func = sess.value()->GetGlobalFunc("runtime.disco.empty");
+    return sess.value()->CallPacked(empty_func, shape, dtype, Optional<Device>(std::nullopt),
+                                    worker0_only,
+                                    /*in_group=*/false);
   } else {
-    return Tensor::Empty(shape, dtype, device);
+    return tvm::runtime::Empty(shape, dtype, device);
   }
 }
 
@@ -316,35 +315,36 @@ ObjectRef FunctionTable::CopyToWorker0(const Tensor& host_array, String buffer_c
     Optional<DRef> buffer = std::nullopt;
     auto it = cached_buffers.find(buffer_cache_key);
     if (it != cached_buffers.end()) {
-      buffer = Downcast<DRef>((*it).second);
+      buffer = (*it).second.as_or_throw<DRef>();
     } else {
-      buffer = Downcast<DRef>(this->Empty(max_reserved_shape, host_array.DataType(), null_device,
-                                          /*worker0_only=*/false));
+      buffer = this->Empty(max_reserved_shape, host_array.dtype(), null_device,
+                           /*worker0_only=*/false)
+                   .as_or_throw<DRef>();
       cached_buffers.Set(buffer_cache_key, buffer.value());
     }
-    Shape real_shape = host_array.Shape();
+    Shape real_shape = host_array.shape();
     DRef buffer_view = nd_view_func_(buffer.value(), real_shape).cast<DRef>();
-    sess->CopyToWorker0(host_array, buffer_view);
+    sess.value()->CopyToWorker0(host_array, buffer_view);
     return buffer_view;
   } else {
     auto it = cached_buffers.find(buffer_cache_key);
     Tensor buffer{nullptr};
     if (it != cached_buffers.end()) {
-      buffer = Downcast<Tensor>((*it).second);
+      buffer = (*it).second.as_or_throw<Tensor>();
       if (buffer_cache_key == "image") {
-        if (tvm::ffi::GetDataSize(*buffer.operator->()) <
-            tvm::ffi::GetDataSize(*host_array.operator->())) {
-          buffer = Tensor::Empty(max_reserved_shape, host_array->dtype, local_gpu_device);
+        if (tvm::ffi::GetDataSize(*buffer.GetDLTensorPtr()) <
+            tvm::ffi::GetDataSize(*host_array.GetDLTensorPtr())) {
+          buffer = tvm::runtime::Empty(max_reserved_shape, host_array.dtype(), local_gpu_device);
           cached_buffers.Set(buffer_cache_key, buffer);
         }
       }
     } else {
-      buffer = Tensor::Empty(max_reserved_shape, host_array->dtype, local_gpu_device);
+      buffer = tvm::runtime::Empty(max_reserved_shape, host_array.dtype(), local_gpu_device);
       cached_buffers.Set(buffer_cache_key, buffer);
     }
-    buffer = buffer.CreateView(host_array.Shape(), host_array->dtype);
-    DLTensor copy_dst = *(buffer.operator->());
-    Tensor::CopyFromTo(host_array.operator->(), &copy_dst);
+    buffer = tvm::runtime::CreateView(buffer, host_array.shape(), host_array.dtype());
+    DLTensor copy_dst = *(buffer.GetDLTensorPtr());
+    tvm::runtime::CopyFromTo(host_array.GetDLTensorPtr(), &copy_dst);
     return buffer;
   }
 }
@@ -354,14 +354,14 @@ void FunctionTable::DebugCallFuncOnAllAllWorker(const String& func_name,
   if (func_args) {
     std::string args = func_args.value();
     if (this->use_disco) {
-      sess->CallPacked(sess->GetGlobalFunc(func_name), args);
+      sess.value()->CallPacked(sess.value()->GetGlobalFunc(func_name), args);
     } else {
       static Function func = Function::GetGlobalRequired(func_name);
       func(args);
     }
   } else {
     if (this->use_disco) {
-      sess->CallPacked(sess->GetGlobalFunc(func_name));
+      sess.value()->CallPacked(sess.value()->GetGlobalFunc(func_name));
     } else {
       static Function func = Function::GetGlobalRequired(func_name);
       func();

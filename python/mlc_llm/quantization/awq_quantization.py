@@ -3,9 +3,11 @@
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional  # noqa: UP035
 
-from tvm import DataType, DataTypeCode, te, tirx, topi
+from tvm import te, topi
 from tvm.relax.frontend import nn
-from tvm.runtime import Tensor
+from tvm_ffi import dtype as DataType
+from tvm_tirx import DataTypeCode, ir, tirx
+from tvm_tirx.runtime import Tensor
 
 from mlc_llm.loader import QuantizeMapping
 
@@ -135,7 +137,7 @@ class AWQQuantize:
         weight: te.Tensor,
         zeros: te.Tensor,
         scale: te.Tensor,
-        out_shape: Optional[List[tirx.PrimExpr]] = None,  # noqa: UP006
+        out_shape: Optional[List[tirx.Expr]] = None,  # noqa: UP006
     ):
         float_weight = convert_uint_to_float(
             weight,
@@ -164,8 +166,8 @@ class AWQQuantize:
                 if out_shape is None
                 else out_shape
             ),
-            fcompute=lambda i, j: tirx.multiply(
-                tirx.subtract(float_weight[i, j], float_zeros[i, j // self.group_size]),
+            fcompute=lambda i, j: tirx.Mul(
+                tirx.Sub(float_weight[i, j], float_zeros[i, j // self.group_size]),
                 scale[i, j // self.group_size],
             ),
             name="dequantize",
@@ -255,8 +257,8 @@ class AWQQuantizeLinear(nn.Module):
                 zeros,
                 scale,
                 [
-                    tirx.IntImm("int64", self.out_features),
-                    tirx.IntImm("int64", self.in_features),
+                    ir.IntImm("int64", self.out_features),
+                    ir.IntImm("int64", self.in_features),
                 ],
             ),
             name_hint="dequantize",

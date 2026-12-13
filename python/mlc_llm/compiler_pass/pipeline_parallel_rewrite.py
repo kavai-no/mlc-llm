@@ -2,20 +2,22 @@
 
 from typing import Dict, List, Optional, Tuple  # noqa: UP035
 
-import tvm
-from tvm import relax, tirx
-from tvm.ir.module import IRModule
+import tvm_ffi
+import tvm_tirx
+from tvm import relax
 from tvm.relax.expr_functor import PyExprMutator, PyExprVisitor, mutator, visitor
+from tvm_tirx import tirx
+from tvm_tirx.ir.module import IRModule
 
 
-@tvm.transform.module_pass(opt_level=0, name="PipelineParallelRewrite")
+@tvm_tirx.transform.module_pass(opt_level=0, name="PipelineParallelRewrite")
 class PipelineParallelRewrite:
     """A compiler pass that rewrites IR for pipeline parallelism."""
 
     def transform_module(
         self,
         mod: IRModule,
-        _ctx: tvm.transform.PassContext,
+        _ctx: tvm_tirx.transform.PassContext,
     ) -> IRModule:
         """IRModule-level transformation"""
         return _PipelineParallelRewriter(mod.clone()).transform()
@@ -57,7 +59,7 @@ class _PipelineParallelRewriter(PyExprMutator):
                 and func.params[num_input].name_hint == "packed_params"
             ), 'Only the extra "packed_params" parameter is allowed'
             self.old_packed_params_var = func.params[num_input]
-            self.new_main_packed_params_var = relax.Var("packed_params", relax.ObjectStructInfo())
+            self.new_main_packed_params_var = relax.Var("packed_params", relax.ObjectType())
             for required_params in required_func_params:
                 for i, param in enumerate(required_params):
                     if param.same_as(self.old_packed_params_var):
@@ -93,7 +95,7 @@ class _PipelineParallelRewriter(PyExprMutator):
                     relax.op.call_builtin_with_ctx(
                         "mlc.multi_gpu.DispatchFunctionByGroup",
                         args=[dispatch_func_args],
-                        sinfo_args=relax.ObjectStructInfo(),
+                        ty_args=relax.ObjectType(),
                     )
                 )
                 dispatch_func_gv = bb.emit_func_output(output)
@@ -109,19 +111,19 @@ class _PipelineParallelRewriter(PyExprMutator):
         required_func_params: List[relax.Var],  # noqa: UP006
         stage_receive_vars: List[relax.Var],  # noqa: UP006
         stage_send_vars: List[relax.Var],  # noqa: UP006
-        func_attrs: tvm.ir.DictAttrs,
+        func_attrs: tvm_tirx.ir.DictAttrs,
         func_output: Optional[relax.Var],
-    ) -> Tuple[tvm.ir.GlobalVar, List[relax.Expr]]:  # noqa: UP006
+    ) -> Tuple[tvm_tirx.ir.GlobalVar, List[relax.Expr]]:  # noqa: UP006
         self.undefined_shape_vars_remap = {}
         self.undefined_param_shape_vars_remap = {}
 
         # Prepare the func parameters (except the shape variables and packed params)
         params, args = self._prepare_stage_func_params_and_args(required_func_params)
         for new_param, old_param in zip(params, required_func_params):
-            self.set_var_remap(old_param.vid, new_param)
+            self.set_var_remap(old_param, new_param)
         # Create new packed params
-        self.new_stage_func_packed_params = relax.Var("packed_params", relax.ObjectStructInfo())
-        self.set_var_remap(self.old_packed_params_var.vid, self.new_stage_func_packed_params)
+        self.new_stage_func_packed_params = relax.Var("packed_params", relax.ObjectType())
+        self.set_var_remap(self.old_packed_params_var, self.new_stage_func_packed_params)
 
         new_func_outputs = []
         with self.builder_.function(func_name, pure=False):
@@ -132,11 +134,11 @@ class _PipelineParallelRewriter(PyExprMutator):
                         relax.call_dps_packed(
                             "runtime.disco.recv_from_prev_group",
                             args=[],
-                            out_sinfo=self._update_struct_info(receive_var.struct_info),
+                            ty_args=[self._update_struct_info(receive_var.ty)],
                         ),
                         name_hint=receive_var.name_hint,
                     )
-                    self.set_var_remap(receive_var.vid, new_receive_var)
+                    self.set_var_remap(receive_var, new_receive_var)
                 # Process the bindings in this stage.
                 for stage_binding in stage_bindings:
                     if stage_binding.var in stage_send_vars or stage_binding.var.same_as(
@@ -147,18 +149,18 @@ class _PipelineParallelRewriter(PyExprMutator):
                             self.visit_expr(stage_binding.value),
                             name_hint=stage_binding.var.name_hint,
                         )
-                        self.set_var_remap(stage_binding.var.vid, new_var)
+                        self.set_var_remap(stage_binding.var, new_var)
                         new_func_outputs.append(new_var)
                     else:
                         self.visit_binding(stage_binding)
             # Emit the calls to send tensors to the next stage.
             for send_var in stage_send_vars:
-                new_send_var = self.get_var_remap(send_var.vid)
+                new_send_var = self.get_var_remap(send_var)
                 self.builder_.emit(
                     relax.Call(
                         relax.ExternFunc("runtime.disco.send_to_next_group"),
                         args=[new_send_var],
-                        sinfo_args=None,
+                        ty_args=None,
                     )
                 )
             # Create the param for the shape variables.
@@ -171,7 +173,7 @@ class _PipelineParallelRewriter(PyExprMutator):
                 if shape_var_arg not in self.undefined_param_shape_vars_remap:
                     shape_var_params.append(shape_var_param)
                     shape_var_args.append(shape_var_arg)
-            params.append(relax.Var("s", relax.ShapeStructInfo(shape_var_params)))
+            params.append(relax.Var("s", relax.ShapeType(shape_var_params)))
             args.append(relax.ShapeExpr(shape_var_args))
             # Add the packed params.
             params.append(self.new_stage_func_packed_params)
@@ -183,7 +185,7 @@ class _PipelineParallelRewriter(PyExprMutator):
                 (
                     new_func_outputs[0]
                     if len(new_func_outputs) == 1
-                    and isinstance(new_func_outputs[0].struct_info, relax.TupleStructInfo)
+                    and isinstance(new_func_outputs[0].ty, relax.TupleType)
                     else new_func_outputs
                 ),
                 params=params,
@@ -209,10 +211,10 @@ class _PipelineParallelRewriter(PyExprMutator):
             super().visit_var_binding_(binding)
             return
 
-        assert isinstance(binding.var.struct_info, relax.TensorStructInfo)
+        assert isinstance(binding.var.ty, relax.TensorType)
         cur_num_undefined_param_shape_vars = len(self.undefined_param_shape_vars_remap)
         new_tensor_struct_info = self._update_struct_info(
-            binding.var.struct_info, self.undefined_param_shape_vars_remap
+            binding.var.ty, self.undefined_param_shape_vars_remap
         )
         has_new_undefined_shape_var = (
             len(self.undefined_param_shape_vars_remap) != cur_num_undefined_param_shape_vars
@@ -222,20 +224,20 @@ class _PipelineParallelRewriter(PyExprMutator):
             **self.undefined_param_shape_vars_remap,
         }
         ret_sinfo = (
-            new_tensor_struct_info if not has_new_undefined_shape_var else relax.ObjectStructInfo()
+            new_tensor_struct_info if not has_new_undefined_shape_var else relax.ObjectType()
         )
         call = relax.call_pure_packed(
             "vm.builtin.tuple_getitem",
             self.new_stage_func_packed_params,
-            relax.PrimValue(binding.value.index),
-            sinfo_args=ret_sinfo,
+            relax.prim_value(binding.value.index),
+            ty_args=ret_sinfo,
         )
         new_binding_var = self.builder_.emit(call, binding.var.name_hint)
         if has_new_undefined_shape_var:
             new_binding_var = self.builder_.match_cast(
                 new_binding_var, new_tensor_struct_info, binding.var.name_hint + "_cast"
             )
-        self.set_var_remap(binding.var.vid, new_binding_var)
+        self.set_var_remap(binding.var, new_binding_var)
 
     def visit_call_(self, call: relax.Call) -> relax.Call:
         call = super().visit_call_(call)
@@ -243,7 +245,7 @@ class _PipelineParallelRewriter(PyExprMutator):
             call.op,
             call.args,
             call.attrs,
-            sinfo_args=[self._update_struct_info(struct_info) for struct_info in call.sinfo_args],
+            ty_args=[self._update_struct_info(struct_info) for struct_info in call.ty_args],
         )
 
     def _prepare_stage_func_params_and_args(
@@ -253,7 +255,7 @@ class _PipelineParallelRewriter(PyExprMutator):
         params: List[relax.Var] = []  # noqa: UP006
         args: List[relax.Expr] = []  # noqa: UP006
         for required_param in required_func_params:
-            struct_info = self._update_struct_info(required_param.struct_info)
+            struct_info = self._update_struct_info(required_param.ty)
             params.append(relax.Var(required_param.name_hint, struct_info))
             args.append(required_param)
 
@@ -261,55 +263,59 @@ class _PipelineParallelRewriter(PyExprMutator):
 
     def _update_struct_info(
         self,
-        struct_info: relax.StructInfo,
+        struct_info: relax.Type,
         undefined_var_remap: Optional[Dict[tirx.Var, tirx.Var]] = None,  # noqa: UP006
-    ) -> relax.StructInfo:
+    ) -> relax.Type:
         if undefined_var_remap is None:
             undefined_var_remap = self.undefined_shape_vars_remap
-        if isinstance(struct_info, relax.TensorStructInfo):
+        if isinstance(struct_info, relax.TensorType):
             return (
-                relax.TensorStructInfo(
+                relax.TensorType(
                     self._update_shape(struct_info.shape.values, undefined_var_remap),
                     struct_info.dtype,
                 )
                 if struct_info.shape is not None and isinstance(struct_info.shape, relax.ShapeExpr)
                 else struct_info
             )
-        if isinstance(struct_info, relax.ShapeStructInfo):
+        if isinstance(struct_info, relax.ShapeType):
             return (
-                relax.ShapeStructInfo(self._update_shape(struct_info.values, undefined_var_remap))
+                relax.ShapeType(self._update_shape(struct_info.values, undefined_var_remap))
                 if struct_info.values is not None
                 else struct_info
             )
-        if isinstance(struct_info, relax.ObjectStructInfo):
-            return relax.ObjectStructInfo()
-        if isinstance(struct_info, relax.TupleStructInfo):
-            return relax.TupleStructInfo(
+        if isinstance(struct_info, relax.ObjectType):
+            return relax.ObjectType()
+        if isinstance(struct_info, relax.TupleType):
+            return relax.TupleType(
                 [self._update_struct_info(field_sinfo) for field_sinfo in struct_info.fields]
             )
         return struct_info
 
     def _copy_undefined_var(
         self,
-        expr: tirx.PrimExpr,
+        expr: tirx.Expr,
         undefined_var_remap: Dict[tirx.Var, tirx.Var],  # noqa: UP006
     ) -> None:
-        def _visit_expr(e: tirx.PrimExpr) -> None:
+        def _visit_expr(e: tirx.Expr) -> None:
             if isinstance(e, tirx.Var) and e not in undefined_var_remap:
-                new_var = tirx.Var(e.name, e.dtype)
+                new_var = tirx.Var(e.name, e.ty)
                 undefined_var_remap[e] = new_var
 
-        tirx.stmt_functor.post_order_visit(expr, _visit_expr)
+        tvm_ffi.structural_walk(expr, (tirx.Var, _visit_expr), order="post")
 
     def _update_shape(
         self,
-        shape: List[tirx.PrimExpr],  # noqa: UP006
+        shape: List[tirx.Expr],  # noqa: UP006
         undefined_var_remap: Dict[tirx.Var, tirx.Var],  # noqa: UP006
-    ) -> List[tirx.PrimExpr]:  # noqa: UP006
+    ) -> List[tirx.Expr]:  # noqa: UP006
         new_shape = []
         for v in shape:
             self._copy_undefined_var(v, undefined_var_remap)
-            new_shape.append(tirx.stmt_functor.substitute(v, undefined_var_remap))
+            new_shape.append(
+                tvm_ffi.structural_map(
+                    v, (tirx.Var, lambda var: undefined_var_remap.get(var, var)), order="post"
+                )
+            )
         return new_shape
 
 
@@ -333,7 +339,7 @@ def _extract_pipeline_stages(
         if (
             isinstance(binding, relax.VarBinding)
             and isinstance(binding.value, relax.Call)
-            and binding.value.op == tvm.ir.Op.get("relax.call_pure_packed")
+            and binding.value.op == tvm_tirx.ir.Op.get("relax.call_pure_packed")
             and binding.value.args[0].global_symbol == "mlc.pipeline_parallel_stage_boundary"
         ):
             assert len(current_stage_bindings) > 0

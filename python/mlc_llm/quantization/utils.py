@@ -3,11 +3,13 @@
 from collections.abc import Sequence
 from typing import Callable, List, Optional  # noqa: UP035
 
-from tvm import IRModule, relax, te, tirx
+from tvm import relax, te
 from tvm.relax.frontend import nn
-from tvm.runtime import DataType, DataTypeCode
 from tvm.s_tir import dlight as dl
-from tvm.target import Target
+from tvm_ffi import dtype as DataType
+from tvm_tirx import IRModule, tirx
+from tvm_tirx.runtime import DataTypeCode
+from tvm_tirx.target import Target
 
 from mlc_llm.support import tensor_parallel as tp
 
@@ -19,7 +21,7 @@ def convert_uint_to_float(
     storage_dtype: str,
     model_dtype: str,
     axis: int = -1,
-    out_shape: Optional[List[tirx.PrimExpr]] = None,  # noqa: UP006
+    out_shape: Optional[List[tirx.Expr]] = None,  # noqa: UP006
     ft_reorder: Optional[bool] = False,
 ) -> te.Tensor:
     """Convert a quantized uint weight to an unquantized float weight."""
@@ -101,7 +103,7 @@ def convert_uint_packed_fp8_to_float(
     model_dtype: str,
     quant_dtype: str,
     axis: int = -1,
-    out_shape: Optional[Sequence[tirx.PrimExpr]] = None,
+    out_shape: Optional[Sequence[tirx.Expr]] = None,
 ) -> te.Tensor:
     """Unpack a fp8 value from the storage dtype and convert to float."""
     assert quant_dtype in ["float8_e4m3fn", "float8_e5m2"]
@@ -121,7 +123,6 @@ def convert_uint_packed_fp8_to_float(
     return te.compute(
         shape=out_shape,
         fcompute=lambda *idx: tirx.reinterpret(
-            quant_dtype,
             tirx.bitwise_and(
                 tirx.shift_right(
                     weight(*idx[:axis], idx[axis] // num_elem_per_storage, *idx[axis + 1 :]),
@@ -129,6 +130,7 @@ def convert_uint_packed_fp8_to_float(
                 ).astype(elem_storage_dtype),
                 tir_bin_mask,
             ),
+            ty=quant_dtype,
         ).astype(model_dtype),
     )
 
@@ -139,7 +141,7 @@ def pack_weight(
     num_elem_per_storage: int,
     weight_dtype: str,
     storage_dtype: str,
-    out_shape: Optional[Sequence[tirx.PrimExpr]] = None,
+    out_shape: Optional[Sequence[tirx.Expr]] = None,
 ):
     """Convert a tensor to a packed format by packing consecutive bits.
     This can be useful for sub-byte quantization.
@@ -156,7 +158,7 @@ def pack_weight(
         The dtype of the input tensor.
     storage_dtype : str
         The dtype of the packed tensor.
-    out_shape : Optional[Sequence[tirx.PrimExpr]]
+    out_shape : Optional[Sequence[tirx.Expr]]
         The output shape of the packed tensor. Zero-padding is added if needed.
     """
     assert weight.dtype == storage_dtype
@@ -174,7 +176,7 @@ def pack_weight(
     r = te.reduce_axis((0, num_elem_per_storage), name="r")
     packed_weight = te.compute(
         shape=out_shape,
-        fcompute=lambda *idx: tirx.sum(
+        fcompute=lambda *idx: te.sum(
             tirx.if_then_else(
                 idx[axis] * num_elem_per_storage + r < k,
                 weight(*idx[:axis], idx[axis] * num_elem_per_storage + r, *idx[axis + 1 :])

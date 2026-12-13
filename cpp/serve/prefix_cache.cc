@@ -5,7 +5,8 @@
 #include "prefix_cache.h"
 
 #include <tvm/ffi/function.h>
-#include <tvm/runtime/nvtx.h>
+
+#include "../support/nvtx.h"
 
 namespace mlc {
 namespace llm {

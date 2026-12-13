@@ -8,6 +8,7 @@
 #include <numeric>
 
 #include "../../support/json_parser.h"
+#include "../../support/nvtx.h"
 
 namespace mlc {
 namespace llm {

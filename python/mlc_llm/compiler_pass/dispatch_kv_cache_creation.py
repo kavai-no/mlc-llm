@@ -3,10 +3,12 @@
 import json
 from typing import Any, Dict, List  # noqa: UP035
 
-import tvm
-from tvm import IRModule, relax
+import tvm_ffi
+import tvm_tirx
+from tvm import relax
 from tvm.relax.frontend.nn.llm import kv_cache
 from tvm.relax.frontend.nn.llm.kv_cache import RopeMode
+from tvm_tirx import IRModule
 
 from mlc_llm.support import logging
 
@@ -20,34 +22,37 @@ def extract_creation_args(func: relax.Function) -> Dict[str, Any]:  # noqa: UP00
     assert isinstance(func.body.blocks[0], relax.DataflowBlock)
     assert isinstance(func.body.blocks[0].bindings[0], relax.VarBinding)
     assert isinstance(func.body.blocks[0].bindings[0].value, relax.Call)
-    assert func.body.blocks[0].bindings[0].value.op == tvm.ir.Op.get("relax.call_pure_packed")
+    assert func.body.blocks[0].bindings[0].value.op == tvm_tirx.ir.Op.get("relax.call_pure_packed")
     call_args = func.body.blocks[0].bindings[0].value.args
     assert isinstance(call_args[0], relax.ExternFunc)
     assert call_args[0].global_symbol == "mlc.create_paged_kv_cache_generic"
     args = call_args[1:]
     assert len(args) == 18
-    assert isinstance(args[0], (relax.StringImm, relax.Tuple))
+    assert isinstance(args[0], (tvm_tirx.ir.StringImm, relax.Tuple))
     # Check if attn_kind is a single value or a list with length of hidden layers
-    if isinstance(args[0], relax.StringImm):
+    if isinstance(args[0], tvm_tirx.ir.StringImm):
         assert args[0].value in ["mha", "mla"]
         attn_kind = args[0].value
     else:
-        assert len(args[0].fields) == args[3].value.value
+        assert len(args[0].fields) == args[3].value
         for i, attention_type in enumerate(args[0].fields):
-            assert isinstance(attention_type, relax.StringImm)
+            assert isinstance(attention_type, tvm_tirx.ir.StringImm)
             assert attention_type.value in ["mha", "mla", "mha_sliding"]
         attn_kind = [args[0].fields[i].value for i in range(len(args[0]))]
     assert isinstance(args[1], relax.ShapeExpr)
-    assert len(args[1].values) == 5
+    assert len(args[1].values) in (5, 6)
     assert isinstance(args[2], relax.ShapeExpr)
     for i in range(3, 18):
         if i in [13, 14, 17]:
             continue
-        assert isinstance(args[i], relax.PrimValue), f"args[{i}] is {type(args[i])}"
-        assert isinstance(args[i].value, (tvm.tirx.IntImm, tvm.tirx.FloatImm))
-    assert isinstance(args[13], relax.StringImm)
-    assert isinstance(args[16], (relax.Constant, relax.PrimValue))
-    assert isinstance(args[17], relax.DataTypeImm)
+        # PrimValue wrappers were phased out of Relax: scalar args are now bare
+        # tirx PrimExprs (IntImm/FloatImm) directly.
+        assert isinstance(args[i], (tvm_tirx.ir.IntImm, tvm_tirx.ir.FloatImm)), (
+            f"args[{i}] is {type(args[i])}"
+        )
+    assert isinstance(args[13], tvm_tirx.ir.StringImm)
+    assert isinstance(args[16], (tvm_tirx.ir.DataTypeImm, tvm_tirx.ir.IntImm, tvm_tirx.ir.FloatImm))
+    assert isinstance(args[17], tvm_tirx.ir.DataTypeImm)
 
     return {
         "attn_kind": attn_kind,
@@ -56,32 +61,35 @@ def extract_creation_args(func: relax.Function) -> Dict[str, Any]:  # noqa: UP00
         "prefill_chunk_size": args[1].values[2],
         "page_size": args[1].values[3],
         "support_sliding_window": args[1].values[4],
+        "layer_sliding_window_size": (
+            args[1].values[5].value if len(args[1].values) == 6 else 1024
+        ),
         "layer_partition": args[2],
-        "num_hidden_layers": args[3].value.value,
-        "num_attention_heads": args[4].value.value,
-        "num_key_value_heads": args[5].value.value,
-        "qk_head_dim": args[6].value.value,
-        "v_head_dim": args[7].value.value,
-        "mla_original_qk_head_dim": args[8].value.value,
-        "mla_original_v_head_dim": args[9].value.value,
-        "rope_mode": args[10].value.value,
-        "rope_scale": args[11].value.value,
-        "rope_theta": args[12].value.value,
+        "num_hidden_layers": args[3].value,
+        "num_attention_heads": args[4].value,
+        "num_key_value_heads": args[5].value,
+        "qk_head_dim": args[6].value,
+        "v_head_dim": args[7].value,
+        "mla_original_qk_head_dim": args[8].value,
+        "mla_original_v_head_dim": args[9].value,
+        "rope_mode": args[10].value,
+        "rope_scale": args[11].value,
+        "rope_theta": args[12].value,
         "rope_scaling": json.loads(args[13].value),
         "rope_ext_factors": args[14],
-        "rotary_dim": args[15].value.value,
-        "enable_disaggregation": bool(args[16].value.value),
+        "rotary_dim": args[15].value,
+        "enable_disaggregation": bool(args[16].value),
         "dtype": args[17].value,
     }
 
 
-@tvm.transform.module_pass(opt_level=0, name="DispatchKVCacheCreation")
+@tvm_tirx.transform.module_pass(opt_level=0, name="DispatchKVCacheCreation")
 class DispatchKVCacheCreation:
     """Rewrite KV cache creation functions to IRModule."""
 
     def __init__(
         self,
-        target: tvm.target.Target,
+        target: tvm_tirx.target.Target,
         flashinfer: bool,
         metadata: Dict[str, Any],  # noqa: UP006
     ) -> None:
@@ -89,7 +97,7 @@ class DispatchKVCacheCreation:
 
         Parameters
         ----------
-        target : tvm.target.Target
+        target : tvm_tirx.target.Target
             The target of the model compilation.
 
         flashinfer : bool
@@ -104,7 +112,7 @@ class DispatchKVCacheCreation:
         self.flashinfer = flashinfer
         self.metadata = metadata
 
-    def transform_module(self, mod: IRModule, _ctx: tvm.transform.PassContext) -> IRModule:
+    def transform_module(self, mod: IRModule, _ctx: tvm_tirx.transform.PassContext) -> IRModule:
         """Entrypoint"""
         func_dict = {}
         creation_func = None
@@ -148,21 +156,19 @@ class DispatchKVCacheCreation:
         self,
         bb: relax.BlockBuilder,
         kwargs: Dict[str, Any],  # noqa: UP006
-    ) -> List[tvm.runtime.Module]:  # noqa: UP006
+    ) -> List[tvm_ffi.Module]:  # noqa: UP006
         """Create the TIR-based PagedKVCache"""
-        max_batch_size = relax.Var(
-            "max_batch_size_", relax.ShapeStructInfo([kwargs["max_batch_size"]])
-        )
+        max_batch_size = relax.Var("max_batch_size_", relax.ShapeType([kwargs["max_batch_size"]]))
         max_total_seq_len = relax.Var(
-            "max_total_seq_len_", relax.ShapeStructInfo([kwargs["max_total_seq_len"]])
+            "max_total_seq_len_", relax.ShapeType([kwargs["max_total_seq_len"]])
         )
         prefill_chunk_size = relax.Var(
-            "prefill_chunk_size_", relax.ShapeStructInfo([kwargs["prefill_chunk_size"]])
+            "prefill_chunk_size_", relax.ShapeType([kwargs["prefill_chunk_size"]])
         )
-        page_size = relax.Var("page_size_", relax.ShapeStructInfo([kwargs["page_size"]]))
+        page_size = relax.Var("page_size_", relax.ShapeType([kwargs["page_size"]]))
         support_sliding_window = relax.Var(
             "support_sliding_window_",
-            relax.ShapeStructInfo([kwargs["support_sliding_window"]]),
+            relax.ShapeType([kwargs["support_sliding_window"]]),
         )
 
         # Ensure 'enable_disaggregation' is optional
@@ -188,7 +194,7 @@ class DispatchKVCacheCreation:
         self,
         bb: relax.BlockBuilder,
         kwargs: Dict[str, Any],  # noqa: UP006
-    ) -> List[tvm.runtime.Module]:  # noqa: UP006
+    ) -> List[tvm_ffi.Module]:  # noqa: UP006
         """Create the FlashInfer-based PagedKVCache"""
         # Filter the cases which FlashInfer does not support.
         if (
@@ -205,19 +211,17 @@ class DispatchKVCacheCreation:
         ):
             return []
 
-        max_batch_size = relax.Var(
-            "max_batch_size_", relax.ShapeStructInfo([kwargs["max_batch_size"]])
-        )
+        max_batch_size = relax.Var("max_batch_size_", relax.ShapeType([kwargs["max_batch_size"]]))
         max_total_seq_len = relax.Var(
-            "max_total_seq_len_", relax.ShapeStructInfo([kwargs["max_total_seq_len"]])
+            "max_total_seq_len_", relax.ShapeType([kwargs["max_total_seq_len"]])
         )
         prefill_chunk_size = relax.Var(
-            "prefill_chunk_size_", relax.ShapeStructInfo([kwargs["prefill_chunk_size"]])
+            "prefill_chunk_size_", relax.ShapeType([kwargs["prefill_chunk_size"]])
         )
-        page_size = relax.Var("page_size_", relax.ShapeStructInfo([kwargs["page_size"]]))
+        page_size = relax.Var("page_size_", relax.ShapeType([kwargs["page_size"]]))
         support_sliding_window = relax.Var(
             "support_sliding_window_",
-            relax.ShapeStructInfo([kwargs["support_sliding_window"]]),
+            relax.ShapeType([kwargs["support_sliding_window"]]),
         )
 
         try:

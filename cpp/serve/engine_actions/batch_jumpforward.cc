@@ -3,11 +3,10 @@
  * \file serve/engine_actions/batch_verify.cc
  */
 
-#include <tvm/runtime/nvtx.h>
-
 #include <cmath>
 #include <exception>
 
+#include "../../support/nvtx.h"
 #include "../config.h"
 #include "../model.h"
 #include "../sampler/sampler.h"
