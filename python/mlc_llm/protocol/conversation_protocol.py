@@ -98,6 +98,8 @@ class Conversation(BaseModel):
     function_string: str = ""
     # whether using function calling or not, helps check for output message format in API call
     use_function_calling: bool = False
+    # Name of the tool parser to use for this template (e.g. "qwen3_coder", "default")
+    tool_parser: str = "default"
 
     def __init__(self, role_templates: Optional[Dict[str, str]] = None, **kwargs):  # noqa: UP006
         # Defaults templates which would be overridden by model specific templates

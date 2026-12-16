@@ -324,9 +324,10 @@ async def request_chat_completion(request: ChatCompletionRequest, raw_request: f
                 logprob_results[choice.index] += choice.logprobs.content
 
     assert all(finish_reason is not None for finish_reason in finish_reasons)
-    use_function_calling, tool_calls_list = engine_base.process_function_call_output(
-        output_texts, finish_reasons
+    used, tool_calls_list, content_list = engine_base.process_function_call_output(
+        output_texts, finish_reasons, tool_parser=getattr(engine, "tool_parser", None), request=request
     )
+    use_function_calling = used
 
     return engine_base.wrap_chat_completion_response(
         request_id=request_id,

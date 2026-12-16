@@ -628,6 +628,23 @@ class MLCEngineBase:
             ]
         }
         self.tokenizer = Tokenizer(model_args[0][0])
+        # Initialize optional tool parser (parser is the sole authority for tool-call extraction)
+        self.tool_parser = None
+        parser_name = (
+            getattr(self.conv_template, "tool_parser", None)
+            or getattr(engine_config, "tool_parser", None)
+            or "default"
+        )
+        if parser_name and parser_name != "default":
+            cls = ToolParserManager.get_parser(parser_name)
+            if cls is not None:
+                try:
+                    self.tool_parser = cls(self.tokenizer)
+                    logger.info("Initialized tool parser: %s", parser_name)
+                except Exception as e:
+                    logger.warning("Failed to init tool parser %s: %s", parser_name, e)
+            else:
+                logger.warning("Unknown tool_parser name: %s", parser_name)
         self._ffi["init_threaded_engine"](
             device,
             self.state.get_request_stream_callback(kind),
@@ -841,6 +858,7 @@ def process_chat_completion_stream_output(
     engine_state: EngineState,
     use_function_calling: bool,
     finish_reasons: List[Optional[str]],  # noqa: UP006
+    tool_parser: Optional[ToolParser] = None,
 ) -> Optional[openai_api_protocol.ChatCompletionStreamResponse]:
     """Process the delta outputs of a single request of ChatCompletion,
     convert the delta output to ChatCompletionStreamResponse and return.
@@ -911,7 +929,35 @@ def process_chat_completion_stream_output(
             engine_state.record_event(request_id, event="skip empty delta text")
             continue
 
-        choices.append(
+        # Tool-parser streaming path (parser owns incremental state)
+        if tool_parser is not None and use_function_calling:
+            if not hasattr(engine_state, "_tool_text_buf"):
+                engine_state._tool_text_buf = {}
+            buf_key = f"{request_id}_{i}"
+            prev = engine_state._tool_text_buf.get(buf_key, "")
+            curr = prev + (delta_output.delta_text or "")
+            engine_state._tool_text_buf[buf_key] = curr
+
+            delta_msg = tool_parser.extract_tool_calls_streaming(
+                previous_text=prev,
+                current_text=curr,
+                delta_text=delta_output.delta_text or "",
+                previous_token_ids=[],
+                current_token_ids=[],
+                delta_token_ids=[],
+                request=request,
+            )
+            if delta_msg is not None:
+                choices.append(
+                    openai_api_protocol.ChatCompletionStreamResponseChoice(
+                        index=i,
+                        finish_reason=None,
+                        delta=delta_msg,
+                    )
+                )
+                continue
+
+                choices.append(
             openai_api_protocol.ChatCompletionStreamResponseChoice(
                 index=i,
                 finish_reason=finish_reasons[i],
@@ -1235,38 +1281,63 @@ def convert_function_str_to_json(stringified_calls: str) -> List[Union[Dict, Non
 def process_function_call_output(
     output_texts: List[str],  # noqa: UP006
     finish_reasons: List[str],  # noqa: UP006
-) -> Tuple[bool, List[List[openai_api_protocol.ChatToolCall]]]:  # noqa: UP006
-    """Process the potential function call results outputted by model,
-    according to the finish reasons.
-    Return whether the output has function call, and the list of tool calls.
+    tool_parser: Optional[ToolParser] = None,
+    request: Optional[openai_api_protocol.ChatCompletionRequest] = None,
+) -> Tuple[bool, List[List[openai_api_protocol.ChatToolCall]], List[str]]:  # noqa: UP006
+    """Parser is the sole authority for tool-call extraction.
+
+    Returns
+    -------
+    used : bool
+        True if any response contained tool calls.
+    tool_calls_list : List[List[ChatToolCall]]
+    content_list : List[str]
+        Residual content (everything before the first tool-call marker).
     """
     n = len(output_texts)
-    tool_calls_list: List[List[openai_api_protocol.ChatToolCall]] = [[] for _ in range(n)]  # noqa: UP006
-    use_function_calling = any(finish_reason == "tool_calls" for finish_reason in finish_reasons)
-    if use_function_calling:
-        for i, output_text in enumerate(output_texts):
-            try:
-                fn_json_list = convert_function_str_to_json(output_text)
-            except (SyntaxError, ValueError):
-                output_text = "Got an invalid function call output from model"
-                finish_reasons[i] = "error"
+    tool_calls_list: List[List[openai_api_protocol.ChatToolCall]] = [[] for _ in range(n)]
+    content_list: List[str] = [""] * n
+    used = False
+
+    for i, text in enumerate(output_texts):
+        if tool_parser is not None:
+            info = tool_parser.extract_tool_calls(text, request)
+            if info.tools_called and info.tool_calls:
+                tool_calls_list[i] = info.tool_calls
+                content_list[i] = info.content or ""
+                finish_reasons[i] = "tool_calls"
+                used = True
             else:
-                tool_calls_list[i] = [
+                content_list[i] = info.content or text
+                if finish_reasons[i] == "tool_calls":
+                    finish_reasons[i] = "stop"
+        else:
+            # legacy AST path
+            try:
+                fn_json_list = convert_function_str_to_json(text)
+                calls = [
                     openai_api_protocol.ChatToolCall(
                         type="function",
                         function=openai_api_protocol.ChatFunctionCall(
-                            name=fn_json_obj["name"], arguments=fn_json_obj["arguments"]
+                            name=obj["name"], arguments=obj["arguments"]
                         ),
                     )
-                    for fn_json_obj in fn_json_list
-                    if fn_json_obj is not None
+                    for obj in fn_json_list
+                    if obj is not None
                 ]
-                if len(tool_calls_list[i]) == 0:
-                    output_texts[i] = "Got an invalid function call output from model"
-                    finish_reasons[i] = "error"
-                else:
+                if calls:
+                    tool_calls_list[i] = calls
                     finish_reasons[i] = "tool_calls"
-    return use_function_calling, tool_calls_list
+                    used = True
+                else:
+                    content_list[i] = text
+            except (SyntaxError, ValueError):
+                content_list[i] = text
+                if finish_reasons[i] == "tool_calls":
+                    finish_reasons[i] = "error"
+
+    return used, tool_calls_list, content_list
+
 
 
 def wrap_chat_completion_response(

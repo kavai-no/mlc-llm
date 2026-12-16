@@ -22,5 +22,6 @@ ConvTemplateRegistry.register_conv_template(
         stop_str=["<|endoftext|>", "<|im_end|>"],
         stop_token_ids=[151643, 151645],
         strip_reasoning_in_history=True,
+        tool_parser="qwen3_json",
     )
 )
